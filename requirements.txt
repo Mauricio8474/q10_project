@@ -4,3 +4,6 @@ pyarrow==20.0.0
 python-dotenv==1.1.0
 openpyxl==3.1.5
 pytest==9.0.3
+# Hace que requests confíe en el almacén de certificados de Windows (necesario si hay
+# inspección TLS local, ej. Norton, sobre api.q10.com) sin desactivar la verificación.
+pip-system-certs==5.3
