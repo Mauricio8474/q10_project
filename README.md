@@ -57,6 +57,10 @@ python main.py excel         # Genera archivos .xlsx para revisión manual
 python main.py reporte       # Reporte bajo rendimiento (CSV + Excel por área/asignatura/curso)
 python main.py reporte_inasistencias  # Reporte inasistencias (8 tablas CSV + Excel)
 python main.py conteo        # Conteo estudiantes (Matriculados/Activos/Cancelados por prog./sede/semestre)
+python main.py permanencia   # Matriculados y permanencia por cohorte de ingreso (ver semestre.json)
+                              #   No forma parte de 'todo'/'rapido': recorre varios periodos vía API,
+                              #   ejecutar aparte cuando se necesite actualizar el seguimiento de permanencia
+python main.py periodos      # Solo GET /periodos (debug: ids, ventanas de fecha, qué periodos ya iniciaron)
 ```
 
 ### Análisis exploratorio
@@ -91,6 +95,10 @@ q10_project/
 │   ├── analisis_inasistencias.py # Clasificación de inasistencias por calendario/seguimiento
 │   ├── reporte_bajo_rendimiento.py # Tablas bajo rendimiento → CSV/Excel (4 hojas)
 │   ├── reporte_inasistencias.py    # Tablas de inasistencias → CSV/Excel (8 hojas)
+│   ├── extract_periodos.py         # GET /periodos → ventanas de fecha reales + colapso de sub-periodos
+│   ├── extract_estudiantes_historico.py # GET /estudiantes por cada periodo descubierto en /periodos
+│   ├── observaciones_matricula.py  # Registro append-only de presencia por periodo (ver abajo)
+│   ├── reporte_permanencia.py      # Cohorte (por Fecha_matricula) + permanencia → CSV/Excel (7 hojas)
 │   ├── consolidar.py           # Consolidación y KPIs
 │   └── generar_excel.py        # Datasets a .xlsx
 │
@@ -104,7 +112,7 @@ q10_project/
 │   ├── inasistencias_por_seguimiento.ipynb
 │   └── dashboard_informe.ipynb       # (futuro)
 │
-├── tests/                      # 99 tests
+├── tests/                      # 140 tests
 │   ├── conftest.py                 # Fixtures compartidos (df_inasistencias_muestra, df_notas_muestra, df_estudiantes_muestra)
 │   ├── test_extract_edades.py
 │   ├── test_utils.py
@@ -112,7 +120,10 @@ q10_project/
 │   ├── test_consolidar.py
 │   ├── test_analisis_inasistencias.py
 │   ├── test_reporte_bajo_rendimiento.py
-│   └── test_reporte_inasistencias.py
+│   ├── test_reporte_inasistencias.py
+│   ├── test_extract_periodos.py
+│   ├── test_reporte_permanencia.py
+│   └── test_observaciones_matricula.py
 │
 └── data/
     ├── raw/                    # Datos crudos
@@ -151,6 +162,7 @@ Archivo JSON externo con toda la configuración específica del semestre. Se mod
 | `cortes_a` | Fechas de corte calendario A |
 | `cortes_b` | Fechas de corte calendario B |
 | `etiquetas_seguimiento` | Etiquetas de seguimiento (`["Seguimiento 1", ...]`) |
+| `periodos_permanencia` | **Opcional**, por defecto `{}`. Los periodos para el reporte de permanencia se descubren automáticamente vía `GET /periodos` (incluye periodos futuros ya creados en Q10 pero aún no iniciados, que se excluyen solos). Si se define aquí (`{"2025-2": [4, 5], "2026-1": [6]}`), actúa como filtro y fija manualmente qué etiquetas extraer — también es el respaldo si `/periodos` no responde (en ese caso no hay fechas reales y las hojas de cohortes/permanencia se omiten, ver abajo) |
 
 ### `src/config.py`
 
@@ -170,7 +182,7 @@ Archivo JSON externo con toda la configuración específica del semestre. Se mod
 ## Arquitectura del pipeline
 
 ```
-main.py  (CLI: python main.py [módulo] — disponible: todo, rapido, cursos, cancelados, notas, estudiantes, inasistencias, consolidar, excel, reporte, reporte_inasistencias, conteo)
+main.py  (CLI: python main.py [módulo] — disponible: todo, rapido, cursos, cancelados, notas, estudiantes, inasistencias, consolidar, excel, reporte, reporte_inasistencias, conteo, permanencia, periodos)
 │
 ├── cursos
 │   └── GET /cursos → data/raw/cursos.parquet
@@ -226,9 +238,87 @@ main.py  (CLI: python main.py [módulo] — disponible: todo, rapido, cursos, ca
 ├── reporte_inasistencias
 │   └── genera inasistencias.xlsx (8 hojas) + CSVs por programa/módulo/seguimiento/sede/cruzadas
 │
-└── conteo
-    └── genera conteo_estudiantes.{csv,xlsx} (Matriculados/Activos/Cancelados por prog./sede/semestre)
+├── conteo
+│   └── genera conteo_estudiantes.{csv,xlsx} (Matriculados/Activos/Cancelados por prog./sede/semestre)
+│
+└── permanencia
+    ├── GET /periodos → ventanas de fecha reales por etiqueta (colapsa "2025-2.1" en "2025-2")
+    ├── GET /estudiantes?Periodo={id} por cada periodo ya iniciado (o el filtro de periodos_permanencia)
+    ├── → data/raw/estudiantes_{periodo}.{csv,parquet} (uno por periodo, tras excluir EXCLUIR_PROGRAMAS)
+    │     + estudiantes_historico_sin_filtrar.{csv,parquet} (sin excluir, para auditar cuánto se pierde)
+    │     + estudiantes_historico.{csv,parquet} (unión filtrada)
+    ├── Cohorte = término real de ingreso, a partir de Fecha_matricula (inmutable) ubicada en la
+    │     ventana de /periodos — NO a partir de Periodo_label (ver nota abajo)
+    ├── registra en data/raw/matricula_observaciones.{csv,parquet} (append-only, NO regenerable)
+    │     qué Periodo_label tenía cada estudiante HOY, para comprobar presencia en el futuro
+    │     en vez de suponerla (ver "Registro de observaciones" abajo)
+    └── → data/reportes/permanencia_estudiantes.xlsx (7 hojas: resumen_periodo, matriculados_periodo,
+        permanencia_cohorte, coherencia_cohorte_nivel, desercion_detalle, cohorte_estudiante,
+        cobertura_observacion) + CSVs
 ```
+
+### Modelo de cohortes y limitación de la API
+
+`GET /estudiantes?Periodo={id}` **no es una foto histórica inmutable**: Q10 reescribe el
+`Consecutivo_periodo` del registro de un estudiante al periodo donde renovó por última vez. Esto
+se confirmó empíricamente: de 400 estudiantes marcados `Antiguo` y en semestre ≥02 en el periodo
+actual (es decir, que por definición estuvieron matriculados antes), solo 9 aparecían en el
+snapshot del periodo anterior y solo 2 en el snapshot de dos periodos atrás. Consultar un periodo
+viejo devuelve casi lo opuesto a "quién estaba matriculado entonces": devuelve a quienes **dejaron
+de renovar** después de ese periodo.
+
+Por eso `reporte_permanencia.py` no compara snapshots por periodo entre sí. En vez de eso:
+- **Cohorte** (entrada real) se calcula ubicando `Fecha_matricula` (fecha de ingreso, estable) en la
+  ventana de fechas real de `/periodos` — no se infiere por mes/año.
+- El `Periodo_label` bajo el que aparece hoy un estudiante se usa solo como su **estado más
+  avanzado confirmado** (Q10 solo mueve esa etiqueta hacia adelante, nunca hacia atrás).
+- Permanencia(Cohorte → periodo destino) = fracción de la cohorte cuyo estado actual ya alcanzó o
+  superó ese periodo destino.
+- Una cohorte solo se reporta si **todos** los periodos posteriores hasta el más reciente ya
+  iniciado fueron extraídos (si falta uno, un desertor de esa cohorte podría estar invisible en
+  el hueco); si no, queda marcada `Cohorte_incompleta` y se excluye de la matriz.
+- `coherencia_cohorte_nivel` cruza la Cohorte calculada contra `Nombre_nivel` (dato independiente
+  de Q10) como chequeo de salud: si la concordancia cae por debajo de ~90%, algo en `/periodos`
+  no corresponde con la realidad académica (ej. un periodo que nunca se dictó).
+- Los semestres transcurridos se calculan con el **orden denso** de periodos (`Orden_label`), no
+  con `Ordenamiento` crudo de Q10 (que no es denso cuando un periodo se divide en sub-periodos).
+
+**Limitación conocida — reingreso tras un hueco.** "Permanencia(Cohorte → destino) = el estado
+actual del estudiante ya alcanzó ese destino" asume progresión **sin interrupciones**: si un
+estudiante se ausentó un periodo y volvió más tarde (`Condicion_matricula == "Reingresante"`),
+estar hoy "adelante" de un checkpoint intermedio no prueba que estuvo ahí — puede estar inflando
+esa celda. En los datos actuales esto solo afecta celdas con un destino que **no** es el periodo
+más reciente (para ese, "estar ahí" ya es evidencia directa, no suposición). La columna
+`Base_evidencia` en `permanencia_cohorte` dice, celda por celda, si el número es `observada`
+(sin suposición) o `mixta` (parte depende de ella) — junto con `Permanecen_observados` /
+`Permanecen_inferidos` para ver cuánto pesa cada parte.
+
+### Registro de observaciones de matrícula (`data/raw/matricula_observaciones.{csv,parquet}`)
+
+Dado que Q10 no conserva historial, el proyecto construye el suyo: cada corrida de
+`python main.py permanencia` **agrega** (nunca sobreescribe) una fila por estudiante con la fecha
+de esa corrida y el `Periodo_label` que tenía en ese momento. Con suficientes corridas acumuladas
+a lo largo del tiempo, deja de ser necesario *suponer* presencia en un periodo — se *comprueba*.
+
+- **Es el único archivo de `data/raw/` que NO es regenerable desde la API.** Por eso está
+  excluido de las reglas genéricas `*.csv`/`*.parquet` del `.gitignore` (ver las dos líneas de
+  negación al final del archivo) — perderlo borra historia que no se puede recuperar.
+- Un periodo solo puede llegar a `Cobertura == "confiable"` (hoja `cobertura_observacion`) si
+  hubo **al menos una corrida mientras el periodo estaba vivo** (dentro de `Fecha_inicio` y
+  `Fecha_fin + 60 días` de cola) y una corrida posterior que ya no agregó estudiantes nuevos
+  (señal de saturación). Si esa ventana ya cerró sin ninguna corrida adentro, `Puede_ser_confiable`
+  queda en `False` **para siempre** — no hay forma de recuperar esa evidencia retroactivamente.
+  Los tres periodos ya cerrados (2025-2, 2026-1, 2026-2) quedaron así: `parcial`, sin ruta de
+  ascenso. El primero que sí puede llegar a `confiable` es `2027-1`.
+- **Cadencia requerida:** corre `python main.py permanencia` al menos una vez mientras cada
+  periodo está vivo (idealmente mensual) y al menos una vez ~60 días después de que cierre. Sin
+  esas corridas, el registro no aporta nada y las celdas siguen en modo inferido indefinidamente
+  — el costo de no correrlo es solo un archivo inerte, no un error.
+- **Sesgo residual:** el registro prueba presencia, no ausencia con certeza absoluta — un
+  estudiante que renueva muy tarde a un periodo y casi de inmediato al siguiente puede no quedar
+  nunca capturado con el tag intermedio, y se marcaría ausente ahí por error. Esto **subestima**
+  la retención, al contrario del sesgo del método inferido (que la sobreestima). La cola de 60
+  días y la cadencia mensual reducen la ventana de error a semanas, no la eliminan.
 
 ## Clasificación de estudiantes
 
@@ -269,11 +359,12 @@ Estas dimensiones se fusionan con la tabla de notas durante la consolidación, l
 | Matrículas canceladas | `GET /matriculas-canceladas` | `Consecutivo_periodo`, `Codigo_programa` |
 | Clasificación estudiantes | `GET /estudiantes?Periodo={id}` | `Periodo` (requerido), `Sede_jornada`, `Programa`, `Curso`, `Limit`, `Offset` (opcionales) |
 | Datos de estudiante | `GET /estudiantes/{codigo}` | Edad, género |
+| Periodos | `GET /periodos` | `Limit`, `Offset` — da `Consecutivo`, `Nombre`, `Fecha_inicio`, `Fecha_fin`, `Ordenamiento` de cada periodo (incluye futuros aún no iniciados) |
 
 ## Tests
 
 ```bash
-pytest tests/ -v    # 99 tests
+pytest tests/ -v    # 140 tests
 ```
 
 ---

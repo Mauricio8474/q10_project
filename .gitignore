@@ -12,3 +12,10 @@ data/processed/*
 *.csv
 *.parquet
 venv/
+
+# Registro append-only de observaciones de matrícula (permanencia): NO es regenerable
+# desde la API (ver src/observaciones_matricula.py) — a diferencia de todo lo demás en
+# data/raw/, perderlo borra historia que no se puede recuperar. Las negaciones deben ir
+# al final: gana el último patrón que coincide.
+!data/raw/matricula_observaciones.parquet
+!data/raw/matricula_observaciones.csv

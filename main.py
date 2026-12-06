@@ -129,6 +129,28 @@ def cmd_reporte_inasistencias():
     generar_reporte_inasistencias()
 
 
+def cmd_permanencia():
+    from src.extract_periodos import ejecutar_extraccion_periodos
+    from src.extract_estudiantes_historico import ejecutar_extraccion_historico
+    from src.reporte_permanencia import generar_reporte_permanencia
+
+    logger.info("=== EXTRAYENDO Y REPORTANDO PERMANENCIA POR PERIODO ===")
+    lookup = ejecutar_extraccion_periodos()
+    df, lookup = ejecutar_extraccion_historico(lookup=lookup)
+    if df.empty:
+        logger.warning("Sin datos históricos — revise /periodos o 'periodos_permanencia' en semestre.json")
+        return
+    resumen_dataframe(df)
+    generar_reporte_permanencia(lookup=lookup)
+
+
+def cmd_periodos():
+    from src.extract_periodos import ejecutar_extraccion_periodos
+
+    df = ejecutar_extraccion_periodos()
+    resumen_dataframe(df)
+
+
 def cmd_conteo():
     logger.info("=== GENERANDO REPORTE DE CONTEO DE ESTUDIANTES ===")
 
@@ -182,7 +204,7 @@ def main():
         "comando",
         nargs="?",
         default="todo",
-        choices=["cancelados", "cursos", "pensum", "notas", "inasistencias", "estudiantes", "consolidar", "excel", "reporte", "reporte_inasistencias", "conteo", "todo", "rapido"],
+        choices=["cancelados", "cursos", "pensum", "notas", "inasistencias", "estudiantes", "consolidar", "excel", "reporte", "reporte_inasistencias", "conteo", "permanencia", "periodos", "todo", "rapido"],
         help="Módulo a ejecutar (default: todo)"
     )
 
@@ -200,6 +222,8 @@ def main():
         "reporte": cmd_reporte,
         "reporte_inasistencias": cmd_reporte_inasistencias,
         "conteo": cmd_conteo,
+        "permanencia": cmd_permanencia,
+        "periodos": cmd_periodos,
         "todo": cmd_todo,
         "rapido": cmd_rapido,
     }[args.comando]()

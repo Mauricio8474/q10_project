@@ -46,3 +46,13 @@ CORTES_B = pd.to_datetime(_SEMESTRE["cortes_b"])
 
 ETIQUETAS_A = _SEMESTRE["etiquetas_seguimiento"]
 ETIQUETAS_B = ETIQUETAS_A[:]
+
+# ---------------------------------------------------
+# PERMANENCIA — override opcional de periodos a seguir
+# Por defecto ({}) los periodos se descubren automáticamente vía
+# GET /periodos (ver src/extract_periodos.py), que también sirve de
+# respaldo si esa llamada falla. Si se define aquí, limita/fija las
+# etiquetas a extraer, ej. {"2025-2": [4, 5], "2026-1": [6]}.
+# ---------------------------------------------------
+
+PERIODOS_PERMANENCIA = _SEMESTRE.get("periodos_permanencia", {})
